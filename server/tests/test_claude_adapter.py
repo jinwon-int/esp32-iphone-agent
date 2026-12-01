@@ -5,6 +5,7 @@
 import importlib.util
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -257,7 +258,7 @@ def test_prewarm_uses_the_waiting_process_and_starts_the_next(adapter, spawned):
     assert text == "DO: home"
     assert {k: info[k] for k in ("warm", "duration_ms", "duration_api_ms")} == {
         "warm": False, "duration_ms": 2100, "duration_api_ms": 1900}
-    assert {"slot_ms", "in_first_ms", "in_result_ms", "in_exit_ms"} <= set(info)  # #141 stage times
+    assert {"slot_ms", "in_first_ms", "in_result_ms"} <= set(info)  # #141 stage times (replied at `result`)
     assert len(spawned) == 2 and warm.size() == 1  # the cold one ran, the next one waits
     assert spawned[1].cmd == adapter.command("SYS", "sonnet") and spawned[1].sent is None
     clock[0] = 10
@@ -371,20 +372,52 @@ def cli_like(stderr_bytes=0, linger=0.2):
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
-def test_send_returns_what_communicate_did_and_notes_the_stages(adapter):
+def test_send_replies_at_the_result_line_and_the_exit_happens_off_the_request(adapter, monkeypatch):
+    """#141 (12-01): the CLI lingers ~0.55 s after `result` on the node; the reply no longer waits for that."""
+    seen = []
+    monkeypatch.setattr(adapter, "log", seen.append)
     stages = {}
-    out, rc = adapter.send(cli_like(linger=0.2), json.dumps({"x": "it"}) + "\n", stages)
-    assert rc == 0 and [json.loads(raw)["type"] for raw in out.splitlines()] == ["system", "result"]
-    assert adapter.result_of(out, rc)[0] == "got it"
-    assert set(stages) == {"in_first_ms", "in_result_ms", "in_exit_ms"}
-    assert stages["in_first_ms"] <= stages["in_result_ms"] <= stages["in_exit_ms"]
-    assert stages["in_exit_ms"] - stages["in_result_ms"] >= 150  # the linger after the reply is what we measure
+    proc = cli_like(linger=1.0)
+    t = time.monotonic()
+    out, rc = adapter.send(proc, json.dumps({"x": "it"}) + "\n", stages)
+    took = time.monotonic() - t
+    assert took < 0.9 and rc is None  # well before the 1 s linger ends; the exit code is not known yet
+    assert [json.loads(raw)["type"] for raw in out.splitlines()] == ["system", "result"]
+    assert adapter.result_of(out, rc)[0] == "got it"  # the same reply as when it waited for the exit
+    assert set(stages) == {"in_first_ms", "in_result_ms"} and stages["in_first_ms"] <= stages["in_result_ms"]
+    assert proc.poll() is None  # still shutting down by itself ...
+    proc.wait(timeout=5)
+    for _ in range(50):  # ... and see_off notes the exit after it
+        if any(m.startswith("cli exit ") for m in seen):
+            break
+        time.sleep(0.05)
+    assert any(m.startswith("cli exit ") and m.endswith("rc=0") for m in seen), seen
+
+
+def test_send_without_a_result_waits_for_the_exit_as_before(adapter):
+    proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.readline(); print('not json'); "
+                             "sys.exit(3)"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True)
+    stages = {}
+    out, rc = adapter.send(proc, "{}\n", stages)
+    assert (out, rc) == ("not json\n", 3) and "in_exit_ms" in stages and "in_result_ms" not in stages
+    with pytest.raises(RuntimeError, match="claude failed: rc=3"):
+        adapter.result_of(out, rc)
+
+
+def test_see_off_ends_a_cli_that_does_not_exit_in_time(adapter, monkeypatch):
+    seen, ended = [], []
+    monkeypatch.setattr(adapter, "log", seen.append)
+    monkeypatch.setattr(adapter, "end", ended.append)
+    stuck = FakeProc([])  # never got input: wait() times out until terminated
+    adapter.see_off(stuck, time.monotonic(), grace=0.01)
+    assert ended == [stuck] and any("still running" in m for m in seen)
 
 
 def test_send_drains_a_large_stderr_without_blocking(adapter, monkeypatch):
     monkeypatch.setattr(adapter, "TIMEOUT", 10.0)
     out, rc = adapter.send(cli_like(stderr_bytes=1 << 20, linger=0), json.dumps({"x": "big"}) + "\n")
-    assert rc == 0 and adapter.result_of(out, rc)[0] == "got big"
+    assert adapter.result_of(out, rc)[0] == "got big"
 
 
 def test_send_times_out_and_retires_the_process(adapter, monkeypatch):
