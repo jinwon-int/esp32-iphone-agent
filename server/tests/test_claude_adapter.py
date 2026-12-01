@@ -74,7 +74,7 @@ def test_ask_builds_a_strict_headless_claude_command(adapter, monkeypatch):
     monkeypatch.setattr(adapter.subprocess, "run", fake_run)
     text, usage, info = adapter.ask("SYS", [{"type": "text", "text": "Goal: x"}], "claude-sonnet-5-5", "low")
     assert text == "THINK: a\nDO: tap 1 2" and usage == {"input_tokens": 12, "output_tokens": 7}
-    assert info == {"warm": False} and adapter.WARM is None
+    assert info["warm"] is False and set(info) == {"warm", "slot_ms"} and adapter.WARM is None
     cmd = seen["cmd"]
     assert cmd[0] == adapter.CLAUDE and cmd[1] == "-p"
     for flag in ("--strict-mcp-config", "--no-session-persistence"):
@@ -176,25 +176,34 @@ class FakeStdin:
     def __init__(self, proc):
         self.proc, self.closed = proc, False
 
+    def write(self, text):
+        self.proc.sent = text
+
     def close(self):
         self.closed = True
         self.proc.events.append("stdin-close")
 
 
 class FakeProc:
+    """A `claude -p` stand-in: it answers once it got its input line and stdin closed (as send() does); a process
+    that never got input (idle prewarm) only goes on terminate/kill, like the real one waiting on stdin."""
+
     def __init__(self, cmd, out=RESULT, rc=0, alive=True, hang=False, stubborn=False):
         self.cmd, self.out, self.returncode, self.alive, self.hang = cmd, out, rc, alive, hang
         self.stubborn, self.killed, self.sent, self.events = stubborn, False, None, []
         self.stdin = FakeStdin(self)
+        self.args = cmd
+
+    @property
+    def stdout(self):
+        return io.StringIO(self.out if self.alive and not self.hang else "")
+
+    @property
+    def stderr(self):
+        return io.StringIO("")
 
     def poll(self):
         return None if self.alive and not self.killed else self.returncode
-
-    def communicate(self, input=None, timeout=None):
-        if self.hang and not self.killed:
-            raise subprocess.TimeoutExpired(self.cmd, timeout)
-        self.sent = input
-        return (self.out if self.alive else ""), ""
 
     def terminate(self):
         self.events.append("terminate")
@@ -206,11 +215,14 @@ class FakeProc:
         self.killed = True
 
     def wait(self, timeout=None):
-        if not self.killed:
+        if self.killed:
+            return self.returncode
+        if self.hang or self.sent is None or not self.stdin.closed:
             raise subprocess.TimeoutExpired(self.cmd, timeout)
         return self.returncode
 
 
+import io  # noqa: E402
 import subprocess  # noqa: E402
 
 
@@ -242,7 +254,10 @@ def test_prewarm_uses_the_waiting_process_and_starts_the_next(adapter, spawned):
     clock = [0.0]
     warm = adapter.Warm(start=adapter.spawn, most=4, max_age=300, clock=lambda: clock[0])
     text, usage, info = adapter.ask("SYS", [], "sonnet", "", warm=warm)
-    assert (text, info) == ("DO: home", {"warm": False, "duration_ms": 2100, "duration_api_ms": 1900})
+    assert text == "DO: home"
+    assert {k: info[k] for k in ("warm", "duration_ms", "duration_api_ms")} == {
+        "warm": False, "duration_ms": 2100, "duration_api_ms": 1900}
+    assert {"slot_ms", "in_first_ms", "in_result_ms", "in_exit_ms"} <= set(info)  # #141 stage times
     assert len(spawned) == 2 and warm.size() == 1  # the cold one ran, the next one waits
     assert spawned[1].cmd == adapter.command("SYS", "sonnet") and spawned[1].sent is None
     clock[0] = 10
@@ -333,3 +348,57 @@ def test_prewarm_limits_are_guarded(adapter, tmp_path, monkeypatch):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         assert (mod.WARM is not None) is on and mod.PREWARM_MAX == most
+
+
+# Stage times (iphone-agent-cast#141): send() reads stdout line by line to note when the first line, the `result`
+# event and the exit came — with a real child process, so pipes, the timeout and a full stderr behave for real.
+
+CLI_LIKE = r"""
+import json, sys, time
+line = sys.stdin.readline()
+sys.stderr.write("e" * int(sys.argv[1]))  # more than a pipe buffer must not block it
+sys.stderr.flush()
+print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
+time.sleep(0.05)
+print(json.dumps({"type": "result", "subtype": "success", "result": "got " + json.loads(line)["x"],
+                  "usage": {"output_tokens": 2}}), flush=True)
+time.sleep(float(sys.argv[2]))  # the CLI cleaning up after its reply
+"""
+
+
+def cli_like(stderr_bytes=0, linger=0.2):
+    return subprocess.Popen([sys.executable, "-c", CLI_LIKE, str(stderr_bytes), str(linger)], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def test_send_returns_what_communicate_did_and_notes_the_stages(adapter):
+    stages = {}
+    out, rc = adapter.send(cli_like(linger=0.2), json.dumps({"x": "it"}) + "\n", stages)
+    assert rc == 0 and [json.loads(raw)["type"] for raw in out.splitlines()] == ["system", "result"]
+    assert adapter.result_of(out, rc)[0] == "got it"
+    assert set(stages) == {"in_first_ms", "in_result_ms", "in_exit_ms"}
+    assert stages["in_first_ms"] <= stages["in_result_ms"] <= stages["in_exit_ms"]
+    assert stages["in_exit_ms"] - stages["in_result_ms"] >= 150  # the linger after the reply is what we measure
+
+
+def test_send_drains_a_large_stderr_without_blocking(adapter, monkeypatch):
+    monkeypatch.setattr(adapter, "TIMEOUT", 10.0)
+    out, rc = adapter.send(cli_like(stderr_bytes=1 << 20, linger=0), json.dumps({"x": "big"}) + "\n")
+    assert rc == 0 and adapter.result_of(out, rc)[0] == "got big"
+
+
+def test_send_times_out_and_retires_the_process(adapter, monkeypatch):
+    monkeypatch.setattr(adapter, "TIMEOUT", 0.5)
+    retired = []
+    monkeypatch.setattr(adapter, "retire", lambda ps: retired.extend(ps) or [adapter.end(p) for p in ps])
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    with pytest.raises(subprocess.TimeoutExpired):
+        adapter.send(proc, "{}\n", {})
+    assert retired == [proc] and proc.poll() is not None
+
+
+def test_is_result_reads_only_the_result_event(adapter):
+    assert adapter.is_result(json.dumps({"type": "result", "result": "x"}))
+    assert not adapter.is_result(json.dumps({"type": "assistant", "message": {"content": "result"}}))
+    assert not adapter.is_result('{"result": broken')

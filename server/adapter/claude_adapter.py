@@ -270,37 +270,90 @@ def result_of(stdout, returncode):
 
 
 def ask(system, blocks, model, effort="", warm=None):
-    """Run one request; returns (text, usage, info). info: warm (bool) and the CLI's duration_ms/duration_api_ms."""
+    """Run one request; returns (text, usage, info). info: warm (bool), the CLI's duration_ms/duration_api_ms,
+    slot_ms (the wait for a concurrency slot) and, with prewarm, the stage times of send() (iphone-agent-cast#141)."""
     warm = WARM if warm is None else warm
     cmd = command(system, model, effort)
     line = json.dumps({"type": "user", "message": {"role": "user", "content": blocks}}) + "\n"
+    queued = time.monotonic()
     with SLOTS:
+        slot_ms = since_ms(queued)
         if not warm:
             p = subprocess.run(cmd, input=line, capture_output=True, text=True, cwd=WORKDIR, timeout=TIMEOUT)
             text, usage, info = result_of(p.stdout, p.returncode)
-            return text, usage, dict(info, warm=False)
+            return text, usage, dict(info, warm=False, slot_ms=slot_ms)
         proc = warm.take(cmd)
         was_warm = proc is not None
+        stages = {}
         try:
-            out, rc = send(proc or spawn(cmd), line)
+            out, rc = send(proc or spawn(cmd), line, stages)
             if was_warm and not out.strip():  # it died while waiting (killed, OOM): run this one fresh
                 log("prewarmed process gave no output; running fresh")
                 was_warm = False
-                out, rc = send(spawn(cmd), line)
+                stages = {}
+                out, rc = send(spawn(cmd), line, stages)
             text, usage, info = result_of(out, rc)
         finally:
             warm.refill(cmd)  # after the reply is in hand, so it does not compete with a cold start
-        return text, usage, dict(info, warm=was_warm)
+        return text, usage, dict(info, warm=was_warm, slot_ms=slot_ms, **stages)
 
 
-def send(proc, line):
-    """Give a started process its one input line; returns (stdout, return code)."""
+def since_ms(t0):
+    return int((time.monotonic() - t0) * 1000)
+
+
+def is_result(raw):
+    """True for the stream-json `result` event line."""
+    if '"result"' not in raw:
+        return False
     try:
-        out, _ = proc.communicate(input=line, timeout=TIMEOUT)
+        return json.loads(raw).get("type") == "result"
+    except (ValueError, AttributeError):
+        return False
+
+
+def send(proc, line, stages=None):
+    """Give a started process its one input line; returns (stdout, return code).
+
+    What it returns, the TIMEOUT for the whole exchange and the retire on timeout are as with communicate(); stdout
+    is read line by line only to note, in `stages`, the ms from the input going in to the first stdout line
+    (in_first_ms), to the `result` event (in_result_ms) and to the process exit (in_exit_ms) — where the time
+    outside the CLI's own duration_ms goes (iphone-agent-cast#141). stderr is drained alongside, as communicate()
+    does, so the CLI never blocks on a full pipe."""
+    stages = {} if stages is None else stages
+    lines, errs = [], []
+    t0 = time.monotonic()
+
+    def read_out():
+        for raw in proc.stdout:
+            if not lines:
+                stages["in_first_ms"] = since_ms(t0)
+            if "in_result_ms" not in stages and is_result(raw):
+                stages["in_result_ms"] = since_ms(t0)
+            lines.append(raw)
+
+    def read_err():
+        errs.append(proc.stderr.read())
+
+    readers = [threading.Thread(target=read_out, daemon=True), threading.Thread(target=read_err, daemon=True)]
+    for r in readers:
+        r.start()
+    try:
+        try:
+            proc.stdin.write(line)
+            proc.stdin.close()
+        except (BrokenPipeError, OSError):  # gone already (as communicate() ignores it): its output tells
+            pass
+        proc.wait(timeout=TIMEOUT)
+        stages["in_exit_ms"] = since_ms(t0)
+        for r in readers:
+            r.join(max(0.0, TIMEOUT - (time.monotonic() - t0)))
+        if any(r.is_alive() for r in readers):  # exited, but something still holds its stdout open
+            raise subprocess.TimeoutExpired(getattr(proc, "args", None), TIMEOUT)
     except subprocess.TimeoutExpired:
         retire([proc])
         raise
-    return out, proc.returncode
+    return "".join(lines), proc.returncode
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -356,7 +409,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(502, {"error": {"message": str(e)[:200]}})
         ms = int((time.time() - started) * 1000)
         timing = "".join(f" {name}={int(info[key])}" for key, name in (("duration_ms", "cli_ms"),
-                                                                       ("duration_api_ms", "api_ms")) if key in info)
+                                                                       ("duration_api_ms", "api_ms"),
+                                                                       ("slot_ms", "slot_ms"),
+                                                                       ("in_first_ms", "in_first_ms"),
+                                                                       ("in_result_ms", "in_result_ms"),
+                                                                       ("in_exit_ms", "in_exit_ms")) if key in info)
         log(f"ok {tag} images={images} kept={kept} ms={ms} out_chars={len(text)} warm={int(info.get('warm', False))}"
             + timing)
         self.reply(200, {"id": "chatcmpl-" + uuid.uuid4().hex[:12], "object": "chat.completion",

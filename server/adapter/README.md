@@ -15,6 +15,11 @@ What it does, per request:
 - Replies with the last `result` event as `choices[0].message.content` and the usage counts.
 - Logs timing and counts only — never prompt text or images. The `ok` line also carries `warm=1|0` (prewarmed
   process or not) and the CLI's own `cli_ms` / `api_ms` from the `result` event, so start-up cost stays measurable.
+  Since iphone-agent-cast#141 it also carries `slot_ms` (the wait for one of the `ADAPTER_CONCURRENCY` slots) and,
+  with prewarm, `in_first_ms` / `in_result_ms` / `in_exit_ms` — ms from the input line going in to the first stdout
+  line, to the `result` event and to the process exit. They say where the ~0.5 s between `ms` and `cli_ms` goes
+  (2026-12-01: ~0.1 s in an offline run with a fake API, ~0.54 s on the node). Only the log changes; the reply,
+  the timeout and the process handling are as before.
 
 ## Prewarm (iphone-agent-cast#136)
 
