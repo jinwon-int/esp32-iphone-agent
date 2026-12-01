@@ -55,6 +55,9 @@ PREWARM_MAX = max(1, env_number("ADAPTER_PREWARM_MAX", "4", int))
 PREWARM_MAX_AGE = env_number("ADAPTER_PREWARM_MAX_AGE", "300", float)
 PREWARM = (os.environ.get("ADAPTER_PREWARM", "1").strip().lower() not in ("0", "off", "no", "false", "")
            and PREWARM_MAX_AGE > 0)
+# Seconds a `claude -p` may take to exit on its own after its reply was sent (iphone-agent-cast#141): the CLI keeps
+# ~0.55 s of shutdown work after the `result` line on the node, now off the request path; past this it is ended.
+EXIT_GRACE = env_number("ADAPTER_EXIT_GRACE", "30", float)
 _shots = threading.Lock()
 _last_prune = [0.0]
 
@@ -313,24 +316,31 @@ def is_result(raw):
 
 
 def send(proc, line, stages=None):
-    """Give a started process its one input line; returns (stdout, return code).
+    """Give a started process its one input line; returns (stdout up to the reply, return code or None).
 
-    What it returns, the TIMEOUT for the whole exchange and the retire on timeout are as with communicate(); stdout
-    is read line by line only to note, in `stages`, the ms from the input going in to the first stdout line
-    (in_first_ms), to the `result` event (in_result_ms) and to the process exit (in_exit_ms) — where the time
-    outside the CLI's own duration_ms goes (iphone-agent-cast#141). stderr is drained alongside, as communicate()
-    does, so the CLI never blocks on a full pipe."""
+    The reply is the stream-json `result` event, the CLI's last one. As soon as it arrives the output so far is
+    returned and the process is left to exit by itself off the request path (see_off): on the node the CLI spends
+    ~0.55 s after `result` before it exits, which every request used to wait for (iphone-agent-cast#141, 12-01).
+    The return code is then None — result_of() reads it only when there is no `result` event.
+    Without a `result` (the process ends first) everything is as before: all of stdout once it exited, with its
+    return code. TIMEOUT bounds the whole exchange; on timeout the process is retired and TimeoutExpired raised.
+    `stages` gets the ms from the input going in to the first stdout line (in_first_ms), to the `result` event
+    (in_result_ms) and, only when the reply waited for it, to the exit (in_exit_ms). stderr is drained alongside, as
+    communicate() does, so the CLI never blocks on a full pipe."""
     stages = {} if stages is None else stages
     lines, errs = [], []
+    answered = threading.Event()  # the `result` line came, or stdout ended
     t0 = time.monotonic()
 
     def read_out():
         for raw in proc.stdout:
             if not lines:
                 stages["in_first_ms"] = since_ms(t0)
+            lines.append(raw)
             if "in_result_ms" not in stages and is_result(raw):
                 stages["in_result_ms"] = since_ms(t0)
-            lines.append(raw)
+                answered.set()
+        answered.set()
 
     def read_err():
         errs.append(proc.stderr.read())
@@ -344,7 +354,13 @@ def send(proc, line, stages=None):
             proc.stdin.close()
         except (BrokenPipeError, OSError):  # gone already (as communicate() ignores it): its output tells
             pass
-        proc.wait(timeout=TIMEOUT)
+        if not answered.wait(TIMEOUT):
+            raise subprocess.TimeoutExpired(getattr(proc, "args", None), TIMEOUT)
+        if "in_result_ms" in stages and proc.poll() is None:
+            reply = "".join(lines)  # up to and including the `result` line (appended before answered was set)
+            threading.Thread(target=see_off, args=(proc, time.monotonic()), daemon=True).start()
+            return reply, proc.returncode
+        proc.wait(timeout=max(0.0, TIMEOUT - (time.monotonic() - t0)))
         stages["in_exit_ms"] = since_ms(t0)
         for r in readers:
             r.join(max(0.0, TIMEOUT - (time.monotonic() - t0)))
@@ -354,6 +370,22 @@ def send(proc, line, stages=None):
         retire([proc])
         raise
     return "".join(lines), proc.returncode
+
+
+def see_off(proc, replied, grace=None):
+    """After the reply went out: let the CLI finish its own shutdown (EXIT_GRACE s), then end() it if it is still
+    there. Logs how long the exit took after the reply — the time requests no longer wait for — and any rc != 0."""
+    grace = EXIT_GRACE if grace is None else grace
+    try:
+        rc = proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        log(f"cli exit: still running {grace:g}s after reply; ending it")
+        end(proc)
+        return
+    except Exception as e:  # noqa: BLE001 - off the request path: never raise from here
+        log(f"cli exit: wait failed: {type(e).__name__}")
+        return
+    log(f"cli exit {since_ms(replied)}ms after reply rc={rc}")
 
 
 class Handler(BaseHTTPRequestHandler):

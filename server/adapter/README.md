@@ -18,8 +18,12 @@ What it does, per request:
   Since iphone-agent-cast#141 it also carries `slot_ms` (the wait for one of the `ADAPTER_CONCURRENCY` slots) and,
   with prewarm, `in_first_ms` / `in_result_ms` / `in_exit_ms` — ms from the input line going in to the first stdout
   line, to the `result` event and to the process exit. They say where the ~0.5 s between `ms` and `cli_ms` goes
-  (2026-12-01: ~0.1 s in an offline run with a fake API, ~0.54 s on the node). Only the log changes; the reply,
-  the timeout and the process handling are as before.
+  (2026-12-01: ~0.1 s in an offline run with a fake API, ~0.54 s on the node). The node's first measurement
+  (12-01, 22 prewarmed requests) put it after the reply: `result` line → exit p50 0.55 s.
+- **Replies at the `result` line** (iphone-agent-cast#141): the adapter answers as soon as the CLI prints its
+  `result` event and lets the process finish its own shutdown off the request path (`ADAPTER_EXIT_GRACE`, 30 s,
+  then it is ended). A separate `cli exit <ms>ms after reply rc=<rc>` line records that exit. Without a `result`
+  event the adapter waits for the exit as before; the reply text and `ADAPTER_TIMEOUT` are unchanged.
 
 ## Prewarm (iphone-agent-cast#136)
 
