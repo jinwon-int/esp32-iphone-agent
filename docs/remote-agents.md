@@ -19,7 +19,11 @@ iphone-agent --url http://127.0.0.1:8890 screenshot phone.jpg
 
 Use the actual server address if it runs elsewhere, including on a Raspberry Pi.
 `IPHONE_AGENT_URL` supplies the default; otherwise the bridge uses localhost.
-The legacy server has no authentication, so it listens on this computer only unless `HOST` says otherwise;
+
+The server's UI token goes with every request as `Authorization: Bearer …`. On the same computer nothing needs
+setting: the client reads `~/.hidagent/ui_token` (or `$HIDAGENT_DATA/ui_token`). From elsewhere, set
+`IPHONE_AGENT_TOKEN` (or `UI_TOKEN`) to the server's token.
+The server listens on this computer only unless `HOST` says otherwise, and needs the token either way;
 the bridge adds no public listener. Install without `[mcp]` if only the CLI is needed.
 
 Configure an MCP client to launch this command (stdio transport):

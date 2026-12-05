@@ -114,7 +114,9 @@ set -a && . ./.env && set +a && .venv/bin/python -m hidagent.receiver           
 set -a && . ./.env && set +a && MIRROR_STREAM=127.0.0.1:8891 .venv/bin/python -m hidagent      # 可以随便重启
 ```
 
-浏览器打开 `http://127.0.0.1:8890`。服务端没有密码，所以默认只监听本机；设置 `HOST=0.0.0.0` 才会对局域网开放。
+浏览器打开 `http://127.0.0.1:8890/?token=<token>`。令牌在第一次启动时生成，保存在 `~/.hidagent/ui_token`
+（服务端启动时会打印位置；也可以用 `UI_TOKEN` 自己指定），浏览器会记住它。服务端默认只监听本机；
+设置 `HOST=0.0.0.0` 会对局域网开放，但仍然需要令牌。
 
 ### Windows
 
@@ -140,7 +142,8 @@ Windows 上不能输入 ASCII 以外的文字（比如中文）：这要靠“�
 
 1. **设置 → 辅助功能 → 触控 → 辅助触控**：打开。
 2. 把板子插到手机上，屏幕上会出现一个圆形指针，网页显示控制器已连接。
-3. **控制中心 → 屏幕镜像 → iPhone Agent**，网页里出现实时画面。
+3. **控制中心 → 屏幕镜像 → iPhone Agent**，第一次需要输入 4 位 AirPlay 配对码（服务端启动时会打印，
+   保存在 `~/.hidagent/airplay_pin`），网页里出现实时画面。
 4. 在网页里打开 **手动操控 → 校准**。服务端会移动指针、在实时画面里找到它，几秒内自动完成校准；
    如果找不到指针，会提示你在画面里精确点一下指针。
 
@@ -170,11 +173,13 @@ Windows 上不能输入 ASCII 以外的文字（比如中文）：这要靠“�
 | `LLM_TOKEN_PARAM` | `auto` | 输出长度参数名：`max_tokens`、`max_completion_tokens`（新版 OpenAI 模型），或 `auto` 自动识别 |
 | `ACTOR_*` / `PLANNER_*` | — | 单独覆盖执行模型 / 规划模型的任意 `LLM_*` 配置 |
 | `AIRPLAY_NAME` | `iPhone Agent` | 手机"屏幕镜像"列表里显示的名字 |
-| `HOST` | `127.0.0.1` | 网页和 API 监听的地址（`0.0.0.0` 对局域网开放，且没有密码） |
+| `HOST` | `127.0.0.1` | 网页和 API 监听的地址（`0.0.0.0` 对局域网开放，仍然需要令牌） |
+| `UI_TOKEN` | 自动生成 | 网页和 API 的令牌，至少 16 个字符（未设置时保存在 `~/.hidagent/ui_token`） |
+| `AIRPLAY_PIN` | 自动生成 | 手机第一次镜像前输入的 4 位配对码（保存在 `~/.hidagent/airplay_pin`）；`off` = 不需要配对码 |
 | `PORT` / `DEVICE_PORT` | `8890` / `7300` | 网页端口 / 板子连接的端口 |
 | `UXPLAY` | `uxplay` | UxPlay 可执行文件（Windows 上如 `C:/msys64/ucrt64/bin/uxplay.exe`） |
 | `MIRROR_STREAM` / `MIRROR_PORT` | — / `8891` | 读取单独运行的接收端的画面（`127.0.0.1:8891`，见上文），不再由服务端自己启动 UxPlay / 接收端提供画面的端口 |
-| `HIDAGENT_DATA` | `~/.hidagent` | 校准数据和调试记录 |
+| `HIDAGENT_DATA` | `~/.hidagent` | 校准数据、令牌和调试记录（仅当前用户可读） |
 | `HIDAGENT_DEBUG` | `0` | 调试模式，见下文 |
 
 ### 本地模型（可选）

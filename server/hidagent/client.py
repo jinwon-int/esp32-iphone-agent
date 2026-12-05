@@ -1,17 +1,34 @@
 """HTTP client for the legacy server, shared by the CLI and optional MCP bridge."""
 
 import os
+from pathlib import Path
 
 import httpx
 
 
+def find_token() -> str | None:
+    """The server's UI token: IPHONE_AGENT_TOKEN, else UI_TOKEN, else the token the server keeps on this computer
+    (HIDAGENT_DATA or ~/.hidagent, file ui_token). None when there is none to send."""
+    for env in ("IPHONE_AGENT_TOKEN", "UI_TOKEN"):
+        if token := os.environ.get(env, "").strip():
+            return token
+    data = Path(os.environ.get("HIDAGENT_DATA", Path.home() / ".hidagent"))
+    try:
+        return (data / "ui_token").read_text().strip() or None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 class IPhoneClient:
-    def __init__(self, url: str | None = None, *, transport=None):
+    def __init__(self, url: str | None = None, *, transport=None, token: str | None = None):
         url = url or os.environ.get("IPHONE_AGENT_URL", "http://127.0.0.1:8890")
         parsed = httpx.URL(url)
         if parsed.scheme not in ("http", "https") or not parsed.host or parsed.query or parsed.fragment:
             raise ValueError("server URL must be an HTTP(S) URL without a query or fragment")
-        self.http = httpx.Client(base_url=url.rstrip("/"), timeout=60, transport=transport, trust_env=False)
+        token = token or find_token()
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        self.http = httpx.Client(base_url=url.rstrip("/"), timeout=60, transport=transport, trust_env=False,
+                                 headers=headers)
 
     def __enter__(self):
         return self

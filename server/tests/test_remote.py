@@ -10,6 +10,11 @@ from hidagent import cli
 from hidagent.client import IPhoneClient
 
 
+def bearer(module) -> dict:
+    """The UI token every API call needs (as the CLI and the MCP bridge send it)."""
+    return {"Authorization": f"Bearer {module.UI_TOKEN}"}
+
+
 @pytest.fixture
 def api(tmp_path, monkeypatch):
     monkeypatch.setenv("HIDAGENT_DATA", str(tmp_path))
@@ -112,7 +117,8 @@ def test_direct_action_and_agent_start_cannot_interleave(api, monkeypatch):
             calls.append(("tap", x, y))
 
         monkeypatch.setattr(module.phone, "tap", tap)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://legacy") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://legacy",
+                                     headers=bearer(module)) as client:
             pending = asyncio.create_task(client.post("/api/tap", json={"x": .5, "y": .4}))
             await entered.wait()
             for path, body in [("/api/key", {"text": "enter"}), ("/api/agent", {"text": "Open Clock"}),
@@ -133,7 +139,8 @@ def test_precise_tap_finds_the_pointer_first(api):
     module, calls = api
 
     async def scenario():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://legacy") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://legacy",
+                                     headers=bearer(module)) as client:
             assert (await client.post("/api/tap", json={"x": .5, "y": .4, "precise": True})).status_code == 200
             assert (await client.post("/api/tap", json={"x": .2, "y": .3})).status_code == 200
 
@@ -156,7 +163,8 @@ def test_invalid_remote_input_is_rejected_before_hid(api, path, body):
     module, calls = api
 
     async def scenario():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://legacy") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://legacy",
+                                     headers=bearer(module)) as client:
             assert (await client.post(path, json=body)).status_code == 422
         assert not calls
 
@@ -167,7 +175,8 @@ def test_non_ascii_text_reaches_the_phone(api):
     module, calls = api
 
     async def scenario():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://legacy") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://legacy",
+                                     headers=bearer(module)) as client:
             assert (await client.post("/api/type", json={"text": "打开设置 ⚙️"})).status_code == 200
 
     asyncio.run(scenario())
@@ -184,7 +193,8 @@ def test_raw_board_commands_make_the_pointer_position_unknown(api, monkeypatch):
     monkeypatch.setattr(module, "device", type("D", (), {"send": staticmethod(send), "connected": True})())
 
     async def scenario():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://legacy") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://legacy",
+                                     headers=bearer(module)) as client:
             assert (await client.post("/api/raw", json={"text": "move 40 0"})).status_code == 200
 
     asyncio.run(scenario())
@@ -202,7 +212,8 @@ def test_raw_board_commands_forget_the_pointer_even_when_the_board_errs(api, mon
     monkeypatch.setattr(module, "device", type("D", (), {"send": staticmethod(send), "connected": True})())
 
     async def scenario():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://legacy") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=module.app), base_url="http://legacy",
+                                     headers=bearer(module)) as client:
             assert (await client.post("/api/raw", json={"text": "move 40 0"})).status_code == 409
 
     asyncio.run(scenario())

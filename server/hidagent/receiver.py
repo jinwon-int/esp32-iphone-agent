@@ -12,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import auth
 from .screen import Screen
 
 log = logging.getLogger(__name__)
@@ -49,11 +50,12 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     name = os.environ.get("AIRPLAY_NAME", "iPhone Agent")
     port = int(os.environ.get("MIRROR_PORT", 8891))
-    data = Path(os.environ.get("HIDAGENT_DATA", Path.home() / ".hidagent"))
-    data.mkdir(parents=True, exist_ok=True)
-    screen = Screen(name, pidfile=data / "uxplay.pid")
+    data = auth.private_dir(Path(os.environ.get("HIDAGENT_DATA", Path.home() / ".hidagent")))
+    pin = auth.airplay_pin(data)  # the same pin as the server's (same data directory or AIRPLAY_PIN)
+    screen = Screen(name, pidfile=data / "uxplay.pid", pin=pin, register=data / "uxplay.register")
     screen.start()
     log.info("AirPlay receiver '%s': frames on 127.0.0.1:%d", name, port)
+    log.info("AirPlay pin: %s", pin or "off (any phone on the network may mirror to the receiver)")
     serve(screen, port)
 
 

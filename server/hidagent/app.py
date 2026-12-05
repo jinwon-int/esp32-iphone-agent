@@ -1,16 +1,18 @@
 """Web API + control page. Run with `python -m hidagent`."""
 
 import asyncio
+import logging
 import os
 import unicodedata
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Response
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from . import auth
 from .agent import Agent
 from .debug import Trace
 from .device import Device, DeviceError
@@ -18,23 +20,53 @@ from .llm import LLM
 from .phone import Phone
 from .screen import Screen
 
-DATA_DIR = Path(os.environ.get("HIDAGENT_DATA", Path.home() / ".hidagent"))
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+DATA_DIR = auth.private_dir(Path(os.environ.get("HIDAGENT_DATA", Path.home() / ".hidagent")))
 DEBUG = os.environ.get("HIDAGENT_DEBUG") == "1"
+log = logging.getLogger(__name__)
+
+UI_TOKEN = auth.ui_token(DATA_DIR)
+UI_TOKEN_FROM_ENV = bool(os.environ.get("UI_TOKEN", "").strip())
+COOKIE = "hidagent_token"
+
+
+class _RedactToken(logging.Filter):
+    """Keep the token out of uvicorn's access log ("GET /?token=… HTTP/1.1"), however it is spelled or encoded:
+    query strings are dropped from access log lines altogether (they carry nothing else worth keeping)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.args:
+            record.args = tuple(auth.redact_query(a) if isinstance(a, str) else a for a in record.args)
+        record.msg = auth.redact_query(str(record.msg))
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_RedactToken())
+# with MIRROR_STREAM the standalone receiver runs UxPlay and applies the pin itself (same data directory)
+AIRPLAY_PIN = auth.airplay_pin(DATA_DIR)
 
 device = Device()
 # MIRROR_STREAM=127.0.0.1:8891 follows a standalone receiver (python -m hidagent.receiver) instead of running
 # UxPlay here, so restarting the server keeps the phone's Screen Mirroring session
 screen = Screen(os.environ.get("AIRPLAY_NAME", "iPhone Agent"), stream=os.environ.get("MIRROR_STREAM"),
-                pidfile=DATA_DIR / "uxplay.pid")
+                pidfile=DATA_DIR / "uxplay.pid", pin=AIRPLAY_PIN, register=DATA_DIR / "uxplay.register")
 phone = Phone(device, DATA_DIR / "calibration.json", screen)
 agent = Agent(phone, screen, LLM.from_env("ACTOR"), LLM.from_env("PLANNER"),
               Trace(DATA_DIR / "traces" if DEBUG else None))
 
 
+def startup_notes(port) -> list[str]:
+    """What the server logs at start-up: where the token is kept, never its value. Under systemd the log goes to
+    the journal, which others may read (adm/systemd-journal groups, backups) and which outlives any token."""
+    ui = "<your UI_TOKEN>" if UI_TOKEN_FROM_ENV else f"<the token in {DATA_DIR / 'ui_token'}>"
+    return [f"web UI: http://<this computer>:{port}/?token={ui}",
+            f"AirPlay pin: {AIRPLAY_PIN or 'off (any phone on the network may mirror to the receiver)'}"]
+
+
 @asynccontextmanager
 async def lifespan(_):
     server = await device.serve("0.0.0.0", int(os.environ.get("DEVICE_PORT", 7300)))
+    for note in startup_notes(os.environ.get("PORT", 8890)):
+        log.info("%s", note)
     screen.start()
     awake = asyncio.create_task(device.keep_awake(screen=screen))
     yield
@@ -54,6 +86,47 @@ class Static(StaticFiles):
 
 
 app.mount("/static", Static(directory=Path(__file__).parent / "static"), name="static")
+
+LOGIN = """<!doctype html><meta charset="utf-8"><title>iPhone Agent</title>
+<body style="font:16px system-ui;max-width:36em;margin:4em auto;padding:0 1em">
+<h1>Token required</h1><p>Open the address with <code>?token=…</code>, using the token kept in
+<code>~/.hidagent/ui_token</code> (or your <code>UI_TOKEN</code>). The server prints where it is when it starts.</p>"""
+
+
+def _cross_origin(request: Request) -> bool:
+    """A state-changing request a browser sent on behalf of another page (even one on this host, another port)."""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return False
+    if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
+        return True
+    origin = request.headers.get("origin")
+    return origin is not None and origin.split("://", 1)[-1].lower() != request.headers.get("host", "").lower()
+
+
+@app.middleware("http")
+async def require_token(request: Request, call_next):
+    """Every page and API call needs the UI token: a cookie (set by opening /?token=…) or an Authorization header
+    (the CLI and the MCP bridge send it, see client.py).
+
+    The cookie is SameSite=Strict and changes are only accepted from this page's own origin, so other pages
+    cannot drive the phone through the user's browser (no CSRF, no DNS rebinding).
+    """
+    path = request.url.path
+    if path.startswith("/static/"):  # the page's own scripts and styles: nothing secret
+        return await call_next(request)
+    if path == "/" and (given := request.query_params.get("token")) is not None and auth.same(given, UI_TOKEN):
+        response = RedirectResponse("/", status_code=303)  # drop the token from the address bar
+        response.set_cookie(COOKIE, UI_TOKEN, max_age=30 * 86400, httponly=True, samesite="strict")
+        return response
+    if _cross_origin(request):
+        return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
+    header = request.headers.get("authorization", "")
+    candidates = (request.cookies.get(COOKIE, ""), header[7:] if header[:7].lower() == "bearer " else "")
+    if any(c and auth.same(c, UI_TOKEN) for c in candidates):  # either may be right (e.g. a stale cookie + header)
+        return await call_next(request)
+    if path == "/":
+        return HTMLResponse(LOGIN, status_code=401)
+    return JSONResponse({"detail": "unauthorized: open the web UI address with ?token=… first"}, status_code=401)
 
 
 class Point(BaseModel):
