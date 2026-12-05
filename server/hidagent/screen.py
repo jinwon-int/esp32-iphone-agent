@@ -23,11 +23,14 @@ class Screen:
     """
 
     def __init__(self, name: str = "iPhone Agent", fps: int = 8, quality: int = 75,
-                 stream: str | None = None, pidfile: Path | None = None):
+                 stream: str | None = None, pidfile: Path | None = None,
+                 pin: str | None = None, register: Path | None = None):
         if stream and not stream.rpartition(":")[2].isdigit():
             raise ValueError(f"MIRROR_STREAM must be host:port, not {stream!r}")
         self.name, self.fps, self.quality = name, fps, quality
         self.stream, self.pidfile = stream, pidfile
+        # pin: a phone must enter it once before it may mirror; register: file of phones that did (UxPlay >= 1.68)
+        self.pin, self.register = pin, register
         self.frame: bytes | None = None
         self.updated = 0.0
         self._proc = None
@@ -103,12 +106,20 @@ class Screen:
     def _launch(self, sink: str, **popen) -> None:
         sink = (f"videorate drop-only=true ! video/x-raw,framerate={self.fps}/1 ! "
                 f"jpegenc quality={self.quality} ! {sink}")
-        uxplay = os.environ.get("UXPLAY", "uxplay")  # e.g. C:/msys64/ucrt64/bin/uxplay.exe
-        self._proc = subprocess.Popen([uxplay, "-n", self.name, "-nh", "-a", "-reset", "0", "-vs", sink],
-                                      **popen)  # UxPlay logs to stdout: keep them in ours
+        self._proc = subprocess.Popen(self.command(sink), **popen)  # UxPlay logs to stdout: keep them in ours
         if self.pidfile:
             Path(self.pidfile).write_text(str(self._proc.pid))
         log.info("AirPlay receiver '%s' started (pid %d)", self.name, self._proc.pid)
+
+    def command(self, sink: str) -> list[str]:
+        """UxPlay's command line for a video sink pipeline."""
+        uxplay = os.environ.get("UXPLAY", "uxplay")  # e.g. C:/msys64/ucrt64/bin/uxplay.exe
+        args = [uxplay, "-n", self.name, "-nh", "-a", "-reset", "0", "-vs", sink]
+        if self.pin:
+            args += ["-pin", self.pin]
+            if self.register:
+                args += ["-reg", str(self.register)]
+        return args
 
     def _run_with_socket(self) -> None:
         """Windows cannot hand UxPlay a pipe, so its pipeline connects back to a local socket instead."""

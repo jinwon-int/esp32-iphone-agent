@@ -124,8 +124,9 @@ set -a && . ./.env && set +a && .venv/bin/python -m hidagent.receiver           
 set -a && . ./.env && set +a && MIRROR_STREAM=127.0.0.1:8891 .venv/bin/python -m hidagent      # restart freely
 ```
 
-Open `http://127.0.0.1:8890` in a browser. The server listens on this computer only, because it has no password;
-set `HOST=0.0.0.0` to open it to your network.
+Open `http://127.0.0.1:8890/?token=<token>` in a browser. The token is generated on the first start and kept in
+`~/.hidagent/ui_token` (the server prints where; set `UI_TOKEN` to choose your own); the browser remembers it.
+The server listens on this computer only; `HOST=0.0.0.0` opens it to your network, and the token is still required.
 
 ### Windows
 
@@ -153,7 +154,8 @@ needs a Mac.
 
 1. **Settings → Accessibility → Touch → AssistiveTouch**: turn it on.
 2. Plug the board into the phone. A round pointer appears; the web page shows *controller connected*.
-3. **Control Center → Screen Mirroring → iPhone Agent**. The live screen appears in the web page.
+3. **Control Center → Screen Mirroring → iPhone Agent**, and enter the 4-digit AirPlay pin the first time (the server
+   prints it at start-up; it is kept in `~/.hidagent/airplay_pin`). The live screen appears in the web page.
 4. In the web page, open **Manual controls → Calibrate**. The server moves the pointer, finds it on the live screen
    and calibrates itself in a few seconds; if it cannot see the pointer, it asks you to click exactly on it.
 
@@ -187,11 +189,13 @@ Set in `server/.env` (see [`.env.example`](server/.env.example)):
 | `LLM_TOKEN_PARAM` | `auto` | Token-limit field: `max_tokens`, `max_completion_tokens` (newer OpenAI models), or `auto` to detect |
 | `ACTOR_*` / `PLANNER_*` | — | Per-role overrides of any `LLM_*` variable |
 | `AIRPLAY_NAME` | `iPhone Agent` | Receiver name in the phone's Screen Mirroring list |
-| `HOST` | `127.0.0.1` | Address the web UI and API listen on (`0.0.0.0` opens them to the network, without a password) |
+| `HOST` | `127.0.0.1` | Address the web UI and API listen on (`0.0.0.0` opens them to the network; the UI token is still required) |
+| `UI_TOKEN` | generated | Web UI and API token, 16+ characters (kept in `~/.hidagent/ui_token` when unset) |
+| `AIRPLAY_PIN` | generated | 4-digit pin a phone enters once before mirroring (kept in `~/.hidagent/airplay_pin`); `off` = no pin |
 | `PORT` / `DEVICE_PORT` | `8890` / `7300` | Web UI port / port the board connects to |
 | `UXPLAY` | `uxplay` | UxPlay executable (e.g. `C:/msys64/ucrt64/bin/uxplay.exe` on Windows) |
 | `MIRROR_STREAM` / `MIRROR_PORT` | — / `8891` | Follow a standalone receiver (`127.0.0.1:8891`, see above) instead of running UxPlay as a child / port that receiver serves frames on |
-| `HIDAGENT_DATA` | `~/.hidagent` | Calibration and debug traces |
+| `HIDAGENT_DATA` | `~/.hidagent` | Calibration, tokens and debug traces (readable by this user only) |
 | `HIDAGENT_DEBUG` | `0` | Debug mode, see below |
 
 ### Local model (optional)
