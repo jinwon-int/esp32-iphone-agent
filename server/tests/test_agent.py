@@ -406,6 +406,31 @@ def test_actor_prompt_asks_to_check_the_item_name_before_done():
     assert "exactly the item the goal names" in done and "go back" in done
 
 
+def test_actor_prompt_allows_done_with_its_last_action_only_when_the_answer_needs_no_look():
+    """iphone-agent-cast#135 C: the app may take a done given with the action that completes the goal (the second look
+    judges the new screen). This loop still drops such a done, so the prompt says the actor sees the screen again."""
+    from hidagent.agent import ACTOR_PROMPT
+
+    text = " ".join(ACTOR_PROMPT.split())
+    assert "done normally stands alone in its reply" in text
+    assert "ONE last action completes the goal and your ANSWER does not depend on what that action will show" in text
+    assert "if the done is not taken, you see the screen again: then say done alone" in text
+    assert "Never use the exception when the goal asks you to read, count or report something from the screen" in text
+    done = " ".join(ACTOR_PROMPT[ACTOR_PROMPT.index("  done ANSWER"):ACTOR_PROMPT.index("  confirm REASON")].split())
+    assert "A done given together with its last action skips this reading" in done
+
+
+def test_actor_prompt_names_the_shortcuts_editor_pitfalls():
+    """iphone-agent-cast#169 (3): 60 taps on the sentence next to a dim parameter token (190f70682138), and a done on a
+    단축어 실행 card whose input was still empty (831dcfd16bab)."""
+    from hidagent.agent import ACTOR_PROMPT
+
+    text = " ".join(ACTOR_PROMPT.split())
+    assert "the control is the dim grey token (앱, 단축어, 변수 선택)" in text
+    assert "plain text and does nothing when tapped" in text
+    assert "A new 단축어 실행 card has an empty input (⟩ shows 입력: 변수 선택): set it before you report done." in text
+
+
 def test_agent_settle_waits_for_a_frame_after_its_own_action(monkeypatch):
     import asyncio
     import time
